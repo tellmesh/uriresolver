@@ -2,7 +2,8 @@
 
 Covers function, REST/MCP, PyPI/npm libraries, files, and device endpoints.
 Never auto-installs packages, defaults safely to dry-run, and routes missing
-capabilities explicitly to URG.
+capabilities explicitly to URG. When two approved bindings compete, URG decides
+too: approval alone does not say which one to use.
 """
 
 from __future__ import annotations
@@ -21,8 +22,14 @@ def select_approved_route(
     manifests: Sequence[Mapping[str, Any]],
     *,
     dry_run: bool = True,
+    binding: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Select only an approved manifest with an exact pinned version."""
+    """Select only an approved manifest with an exact pinned version.
+
+    ``binding`` is the ``(id, version)`` that a policy chose for this capability. Without it a route is
+    selected only when there is exactly one; the order of ``manifests`` never decides. ``binding`` cannot
+    select a manifest that is not approved and pinned.
+    """
     if not isinstance(capability, str) or not capability.strip():
         raise ValueError("capability must be a non-empty string")
     if kind not in SUPPORTED_KINDS:
@@ -39,20 +46,12 @@ def select_approved_route(
         and m["version"].strip() != ""
         and m["version"].strip().lower() not in {"latest", "*", "any"}
     ]
-    if not matches:
-        return {
-            "schema": ROUTING_SCHEMA,
-            "status": "missing_capability",
-            "capability": capability,
-            "kind": kind,
-            "route_to": "urg",
-            "auto_install": False,
-            "dry_run": bool(dry_run),
-            "selected": None,
-        }
+    # The same binding listed twice is one binding.
+    routes = {(str(m.get("id") or ""), m["version"].strip(), str(m.get("endpoint") or "")): m for m in matches}
+    if binding is not None:
+        routes = {key: m for key, m in routes.items() if key[:2] == tuple(binding)}
 
-    chosen = sorted(matches, key=lambda m: (str(m.get("id") or ""), str(m["version"])))[0]
-    return {
+    result: dict[str, Any] = {
         "schema": ROUTING_SCHEMA,
         "status": "selected",
         "capability": capability,
@@ -60,9 +59,19 @@ def select_approved_route(
         "route_to": None,
         "auto_install": False,
         "dry_run": bool(dry_run),
-        "selected": {
-            "id": chosen.get("id"),
-            "version": chosen["version"].strip(),
-            "endpoint": chosen.get("endpoint"),
-        },
+        "selected": None,
     }
+    if len(routes) != 1:
+        result["status"] = "ambiguous_binding" if routes else "missing_capability"
+        result["route_to"] = "urg"
+        if routes:
+            result["candidates"] = [{"id": key[0], "version": key[1], "endpoint": key[2]} for key in sorted(routes)]
+        return result
+
+    chosen = next(iter(routes.values()))
+    result["selected"] = {
+        "id": chosen.get("id"),
+        "version": chosen["version"].strip(),
+        "endpoint": chosen.get("endpoint"),
+    }
+    return result
